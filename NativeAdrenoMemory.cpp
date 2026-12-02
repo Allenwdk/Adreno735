@@ -557,10 +557,15 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes,unsi
     if(!mapping_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);   /* system memory */
     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,NativeAdrenoInvalidate);
 }
-/* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain each span's part of
- * [offset, offset+bytes) by physical address. */
+/* Host models can provide the per-span physical maintenance implementation. */
+extern IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *,size_t,
+    size_t,size_t,NativeAdrenoCacheOperation) __attribute__((weak));
+
+/* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one). */
 IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)
 {
+    if(NativeAdrenoMaintainPhysicalSpans)
+        return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op);
     for(size_t i=0;i<span_count_;++i) {
         const NativeAdrenoPhysicalSpan &span=spans_[i];
         const size_t begin=offset>span.offset?offset:span.offset;

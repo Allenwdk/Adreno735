@@ -58,6 +58,7 @@ struct CpPeer {
     std::vector<uint32_t> regs;
     std::vector<uint32_t> writes;
     unsigned publish=0,acquire=0,barriers=0,fail_publish=0,fail_acquire=0,fail_barrier=0;
+    uint32_t fail_read_reg=UINT32_MAX;
     bool fail_stall=false;
     CpPeer():regs(0x10000,0){}
 };
@@ -66,7 +67,7 @@ static uint64_t clock_us=0;
 static int cwrite(void *c,uint32_t reg,uint32_t v)
 {CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
 static int cread(void *c,uint32_t reg,uint32_t *v)
-{CHECK(c==&cp && v && reg<cp.regs.size());if(cp.fail_stall && reg==0x0210)return 1;*v=cp.regs[reg];return 0;}
+{CHECK(c==&cp && v && reg<cp.regs.size());if(reg==cp.fail_read_reg || (cp.fail_stall && reg==0x0210))return 1;*v=cp.regs[reg];return 0;}
 static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return cp.barriers==cp.fail_barrier;}
 static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
 {CHECK(c==&cp && w && (bytes==32768 || bytes==4096));++cp.publish;return cp.publish==cp.fail_publish;}
@@ -130,6 +131,32 @@ extern "C" {extern volatile uint32_t native_adreno_submit_ibs[4],native_adreno_d
     extern volatile uint64_t native_adreno_submit_us[8];}
 int main()
 {
+    /* A full ring leaves a requested table pending while hardware still uses the old one. Closing the old VM must leave it. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoVm process;
+        NativeAdrenoTablePages process_tables;
+        ArmSmmu4KLiveArena arena;
+        ArmSmmu4KLiveState state{};
+        ArmSmmu4KLiveVisibility visibility;
+        CHECK(NativeAdrenoPrepareSmmuMemory(&process_tables,32,40,0x800000,65536,0,16,&arena,&state,&visibility)==0);
+        ArmSmmu4KContextConfig process_context=context;
+        process_context.lower=&arena.config;process_context.lower_tables=&state.tables;
+        process_context.asid=16;process_context.ttbr0_switched=1;
+        state.detached=1;state.context_offset=CB;
+        NativeAdrenoVmRegion lower={&process_tables,&arena,&state};
+        CHECK(process.attach(&smmuio,&process_context,&streams,&lower,nullptr,32,1000)==0);
+        uint64_t installed=process.ttbr0();
+        auto write=[](void *cookie,uint64_t ttbr)->IOReturn {*static_cast<uint64_t *>(cookie)=ttbr;return 0;};
+        CHECK(p.submit.setTableSwitching(2,write,&installed)==0);
+        p.ring.tableInstalled(process.ttbr0());
+        p.ring.useTable(p.vm.ttbr0());
+        CHECK(p.ring.tablePending() && installed==process.ttbr0());
+        CHECK(p.submit.forgetVm(&process,&ringclock,1000)==0);
+        CHECK(installed==p.vm.ttbr0() && !p.ring.tablePending());
+        CHECK(process.detach()==0 && process_tables.release()==0);
+        std::puts("PASS a pending table change cannot hide a closing VM from the idle TTBR0 reset");
+    }
     /* One validated indirect-buffer submission with exact ring bytes. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
@@ -340,11 +367,11 @@ int main()
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t fence=0;
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess);
-        native_adreno_stall[2]=0xdeadbeef;cp.fail_stall=true;
+        native_adreno_stall[2]=0xdeadbeef;cp.fail_read_reg=0x0210;
         bool hung=false;
         for(unsigned i=0;i<4 && !hung;++i)CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess);
         CHECK(hung && native_adreno_stall_capture_status && native_adreno_stall[2]==0);
-        cp.fail_stall=false;
+        cp.fail_read_reg=UINT32_MAX;
         std::puts("PASS failed hang capture does not retain a previous CP snapshot");
     }
     /* msm hangcheck: no fence progress with work pending is a hang once the CP state stops moving or after three progress retries; recovery
@@ -454,6 +481,14 @@ int main()
         /* A waiter's check is its own ring's: the high ring's finished fence is not pending while the scanout's prefix still waits for
          * the low ring's older one. Neither an unknown fence nor fence 0 is pending (wait() answers those). */
         CHECK(p.submit.fencePending(first) && !p.submit.fencePending(second) && !p.submit.fencePending(second+1) && !p.submit.fencePending(0));
+        uint32_t exactRing=2;
+        bool exactComplete=false;
+        CHECK(p.submit.scanoutFenceRing(second,exactRing) && exactRing==0);
+        CHECK(p.submit.scanoutFenceProgress(second,exactRing,exactComplete) && exactComplete);
+        CHECK(p.submit.scanoutFenceRing(first,exactRing) && exactRing==1);
+        CHECK(p.submit.scanoutFenceProgress(first,exactRing,exactComplete) && !exactComplete);
+        CHECK(!p.submit.scanoutFenceProgress(second+1,0,exactComplete));
+        CHECK(!p.submit.scanoutFenceProgress(first,2,exactComplete));
         p.submit.nextPriority(0);uint32_t running=0;CHECK(p.submit.submit(&p.vm,&buffer,1,8,&running,&ringclock)==0);
         cp.regs[0x08a0]=0x340;(void)p.submit.preemptIrq();
         CHECK(p.submit.fencePending(running) && p.submit.fencePending(first));
@@ -466,6 +501,48 @@ int main()
         CHECK(p.submit.fenceProgress(&issued,&retired) && issued==second && retired==second);
         CHECK(p.submit.wait(first,&ringclock,0)==0 && p.submit.observeFence(first,nullptr,0)==0);
         CHECK(p.submit.wait(second+1,&ringclock,0)==kIOReturnBadArgument);
+        const auto switchComplete=[&] {
+            cp.regs[0x08a0]=0x340;
+            CHECK(p.submit.preemptIrq());
+        };
+        const auto queueWork=[&](unsigned priority,uint64_t queue) {
+            uint32_t fence=0;
+            p.submit.nextPriority(priority);
+            CHECK(p.submit.submit(&p.vm,&buffer,1,queue,&fence,&ringclock)==0);
+            return fence;
+        };
+        for(bool early:{true,false}) {
+            clock_us+=4000;
+            const uint32_t highFirst=queueWork(0,8);
+            if(cp.regs[0x08a0]==0x341)switchComplete();
+            const uint32_t blocker=queueWork(1,7);
+            const uint32_t target=queueWork(0,8);
+            const uint32_t newer=queueWork(0,8);
+            fencemem[1]=highFirst;
+            CHECK(p.submit.retireCompleted()==0);
+            CHECK(p.submit.fenceProgress(&issued,&retired) && retired==blocker-1);
+            CHECK(!p.submit.boostScanoutFence(target,retired) && cp.regs[0x08a0]==0x340);
+            fencemem[1]=target;
+            CHECK(p.submit.retireCompleted()==0);
+            CHECK(p.submit.boostScanoutFence(target,retired) && cp.regs[0x08a0]==0x341);
+            CHECK(p.submit.fenceProgress(&issued,&retired) && issued==newer && retired==blocker-1);
+            CHECK(!p.submit.boostScanoutFence(target,retired)); // A switch is already in flight.
+            switchComplete();
+            const uint32_t lowLater=queueWork(1,7);
+            if(early)lowfence[1]=blocker;
+            else clock_us+=2001;
+            CHECK(p.submit.retireCompleted()==0 && cp.regs[0x08a0]==0x341);
+            switchComplete();
+            CHECK(p.submit.fenceProgress(&issued,&retired));
+            CHECK(retired==(early?target:blocker-1));
+            CHECK(!p.submit.boostScanoutFence(target,retired) && cp.regs[0x08a0]==0x340);
+            fencemem[1]=newer;
+            CHECK(p.submit.retireCompleted()==0 && cp.regs[0x08a0]==0x341);
+            switchComplete();
+            lowfence[1]=lowLater;
+            CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+        }
+        std::puts("PASS scanout boosts only a blocking low-ring prefix, preserves completion, ends early and bounds long jobs");
         CHECK(p.submit.setTableSwitching(1,write,nullptr)==0);p.submit.nextPriority(2);
         CHECK(p.submit.submit(&p.vm,&buffer,1,7,&second,&ringclock)==0 && p.ring.lastSubmitted()==second);
         fencemem[1]=second;CHECK(p.submit.retireCompleted()==0);
@@ -503,9 +580,8 @@ int main()
         CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
         std::puts("PASS a pausing wait drives the ring switch for a low-ring job");
     }
-    for(bool faulted:{false,true}) {
-        /* A switch back to the first ring that the CP never finishes: the first-ring job behind it is stranded, not guilty. Its
-         * client keeps its device, and the job runs again after the restart. */
+    for(unsigned stranded_ring=0;stranded_ring<2;++stranded_ring) for(bool faulted:{false,true}) {
+        /* A switch the CP never finishes leaves the destination's oldest job unexecuted. Check both switch directions. */
         Path p;CHECK(exposed(p)==kIOReturnSuccess);NativeAdrenoRing low;
         static uint32_t lowfence[1024];std::memset(lowfence,0,sizeof(lowfence));
         uint32_t lowmem[8192]{};uint8_t rec[2][64]{},info[2][32]{};
@@ -519,32 +595,45 @@ int main()
         CHECK(p.submit.setTableSwitching(2,write,nullptr)==0);
         p.ring.tableInstalled(0xaaaa000);low.tableInstalled(0xbbbb000);
         NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t low_fence=0,high_fence=0;
-        clock_us=1;p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&low_fence,&ringclock)==0);
-        CHECK(cp.regs[0x08a0]&1);cp.regs[0x08a0]&=~1u;CHECK(p.submit.preemptIrq());   /* the CP is on the second ring */
-        lowfence[1]=low_fence;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
-        p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&high_fence,&ringclock)==0);
-        CHECK(cp.regs[0x08a0]&1);                                                    /* the switch back, which never finishes */
-        const uint32_t timeouts=native_adreno_switch_timeouts;
-        clock_us+=1100000;
-        for(unsigned i=0;i<3;++i)CHECK(p.submit.retireCompleted()==0);
-        CHECK(native_adreno_switch_timeouts==timeouts+1);
+        clock_us=1;
+        if(stranded_ring==0) {
+            p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&low_fence,&ringclock)==0);
+            CHECK(cp.regs[0x08a0]&1);cp.regs[0x08a0]&=~1u;CHECK(p.submit.preemptIrq());
+            lowfence[1]=low_fence;CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+        }
+        p.submit.nextPriority(stranded_ring==0?0:1);
+        CHECK(p.submit.submit(&p.vm,&buffer,1,8,&high_fence,&ringclock)==0);
+        CHECK(cp.regs[0x08a0]&1);
+        const uint32_t timeouts_before=native_adreno_switch_timeouts;
+        cp.fail_read_reg=0x0211;  /* A diagnostic read must not poison the ring. */
+        clock_us+=1100000;CHECK(p.submit.retireCompleted()==0);
+        CHECK(!p.ring.poisoned());
+        cp.fail_read_reg=UINT32_MAX;
+        CHECK(p.submit.retireCompleted()==0 && p.submit.retireCompleted()==0);
+        CHECK(native_adreno_switch_timeouts==timeouts_before+1);
+        if(faulted)cp.fail_read_reg=0x0211;
         bool hung=false;
         for(unsigned i=0;i<4 && !hung;++i) {clock_us+=1000;CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess);}
         CHECK(hung && p.submit.deadReason()==2);
         CHECK(native_adreno_stall_hang && native_adreno_stall[0]==high_fence);
-        CHECK(native_adreno_stall_capture_status==0);
+        CHECK((native_adreno_stall_capture_status!=0)==faulted);
+        CHECK(!p.ring.poisoned() && !low.poisoned());
+        cp.fail_read_reg=UINT32_MAX;
         NativeAdrenoRecovery result{};
         auto restart=[](void *,NativeAdrenoRing *ring,uint32_t completed)->IOReturn {return ring->restart(completed);};
         CHECK(p.submit.recover(restart,nullptr,&ringclock,&result,faulted?0x80000002u:0)==kIOReturnSuccess);
         if(faulted) {
             CHECK(result.guilty==&p.vm && !p.submit.lastRecoveryStranded() && !result.replayed &&
                 result.completed==high_fence && p.submit.outstanding()==0 && p.vm.hangs()==1);
-        } else {
-            CHECK(!result.guilty && p.submit.lastRecoveryStranded() && result.replayed==1 &&
-                result.completed==high_fence-1 && fencemem[1]==high_fence-1 && p.ring.lastSubmitted()==high_fence && p.submit.outstanding()==1);
+            continue;
         }
-        std::puts(faulted?"PASS SMMU fault selects guilty recovery during a stranded switch":
-            "PASS a stranded switch is counted once and replays the oldest pending job");
+        CHECK(!result.guilty && p.submit.lastRecoveryStranded() && p.submit.outstanding()==1);
+        CHECK(result.completed==high_fence-1 && result.replayed==1 && p.ring.lastSubmitted()==high_fence);
+        CHECK(fencemem[1]==high_fence-1 && p.submit.fencePending(high_fence));
+        CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==1);
+        fencemem[1]=high_fence;
+        CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
+        std::printf("PASS ring %u's oldest stranded job is replayed and retires only at its completed fence\n",stranded_ring);
     }
     /* The driver's own synchronized buffers at a submission: not cleaned, and audited by the first 8 submissions and every 1024th. A
      * dirty line the audit finds ends the trust: that submission and every later one clean them again, and the audits stop. */
@@ -821,7 +910,7 @@ int main()
             NativeAdrenoRecovery recOut={};
             CHECK(p.submit.recover(restartHook,nullptr,&ringclock,&recOut,0)==0);
             CHECK(spy.calls==4);
-        
+
         /* M4.9 R2-1: softwareFenceStatus() MUST clamp against ALL job.active entries (NEVER raw HW fence)
          * and expose per-ring retired fences for dual-ring inversion. */
         {
