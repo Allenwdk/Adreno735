@@ -406,13 +406,6 @@ static void nativeAdrenoCaptureHang(uint32_t n)
     if(ibs)nativeAdrenoHangWords(n,"last-ib",native_adreno_ib_log[(ibs-1)&3],4+28);
 }
 
-static void recoveryLine(const char *text)
-{
-    IOLog("[adreno recovery] %s\n",text);
-    uint64_t values[12]={};
-    strlcpy(reinterpret_cast<char *>(&values[1]),text,sizeof(values)-sizeof(values[0]));
-    native_gpu_trace_record(GpuTraceProblem,0,values,12);
-}
 /* The last SMMU fault's place in the selected job's VM: the mapping at or below the address (start, bytes), the next mapping's
  * start, the address, and the process that opened the VM. Compare the saved hardware TTBR0 before attributing the fault. */
 extern "C" {volatile uint64_t native_adreno_fault_place[4];char native_adreno_fault_owner[20];}
@@ -696,7 +689,8 @@ NativeAdrenoPreparedAlloc *AGXDeviceUserClient::prepareAllocation(uint32_t selec
     auto *call=IONew(NativeAdrenoPreparedAlloc,1);if(!call)return nullptr;
     *call=NativeAdrenoPreparedAlloc{};
     call->connection=this;call->request=request;call->began=began;call->limited=mach_absolute_time();
-    (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&call->pages,preflightOutputBits_);
+    (void)NativeAdrenoMemory::prepareSystem((size_t)request.bytes,NativeAdrenoUserClient::systemWriteCombined(),&call->pages,preflightOutputBits_,
+        NativeAdrenoUserClient::ownedCoherent());
     call->prepared=mach_absolute_time();return call;
 }
 extern "C" void *native_adreno_prepare_external(IOUserClient *client,uint32_t selector,const IOExternalMethodArguments *args)
