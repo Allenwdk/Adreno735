@@ -172,6 +172,9 @@ private:
         PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 20 ms */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     uint64_t low_service_us_=0,low_slice_until_=0;
+    bool scanout_slice_=false;
+    uint32_t scanout_blocker_=0,scanout_target_=0;
+    uint64_t scanout_boost_us_=0;
     uint32_t dead_reason_=0,rescues_=0,recovery_epoch_=0;
     /* M4.8 3D-4: 256-slot zero-heap GPU write generation table keyed by {first_pa, mid_pa, last_pa}.
      * overflow_gen starts at 1 and increments on slot eviction, incomplete fallback submit, or recovery/reset. */
@@ -202,7 +205,7 @@ private:
      * through it. */
     NativeAdrenoRing *ring(unsigned index=0) {return index<ring_count_?rings_[index]:ring_;}
     const NativeAdrenoRing *ring(unsigned index=0) const {return index<ring_count_?rings_[index]:ring_;}
-    void driveSwitch(const NativeAdrenoRingClock *clock);
+    void driveSwitch(const NativeAdrenoRingClock *clock,const uint32_t *scanoutTarget=nullptr);
     /* The ring's wait for wait(): held, a fence a job holds (NativeAdrenoRing::wait), otherwise an earlier one (observeFence). With
      * two rings a wait that pauses drives the switch between them after every pause. */
     NativeAdrenoRingFence waitOnRing(NativeAdrenoRing *r,bool held,uint32_t fence,const NativeAdrenoRingClock *clock,
@@ -213,7 +216,7 @@ private:
     /* A retired job's GPU time into native_adreno_job_time and the two job tables (stamped: NativeAdrenoRing::timeline's status). */
     void noteJobTime(const Job &job,uint32_t stamped,uint64_t start,uint64_t end);
     /* noteStall's CP snapshot (native_adreno_stall, _stall_mem, _stall_ring), taken before the first stage acts. */
-    void snapshot(uint32_t next,uint32_t waited,uint64_t now,uint64_t pending,NativeAdrenoRing *stalled);
+    void snapshot(uint32_t next,uint32_t waited,uint64_t now,uint64_t pending,NativeAdrenoRing *stalled,bool stranded=false);
     uint32_t stall_begin_cp_[6]{};   /* the CP's progress at the stalled fence's first timed-out wait */
     uint32_t stall_begin_bv_[5]{};   /* and the BV thread's */
     uint64_t ring_retired_us_[2]{};uint32_t ring_retired_fence_[2]{};   /* the newest retirement seen on each ring */
@@ -251,6 +254,9 @@ public:
     bool preemptIrq();
     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
+    bool boostScanoutFence(uint32_t target,uint32_t completedPrefix);
+    bool scanoutFenceRing(uint32_t fence,uint32_t &index);
+    bool scanoutFenceProgress(uint32_t fence,uint32_t index,bool &complete);
     /* OPT-E1: global progress plus per-ring highest pending producer fence for a scanout surface
      * identified by physical pages (first_pa, mid_pa, last_pa). Falls back conservatively on any
      * job with !writes_complete or zero first_pa. */

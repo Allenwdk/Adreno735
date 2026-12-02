@@ -151,6 +151,7 @@ class NativeAdrenoVm final {
     void trackImportedMap(Mapping *record,uint32_t my_slot);
     void trackImportedUnmap(Mapping *record,uint32_t my_slot);
     size_t free_hint_=0;   /* no free mappings_ slot below it */
+    char owner_[20]={};
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
     size_t class_spans_[16]{};   /* mapped spans per alias class, so a map counts the other classes without a walk */
     size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
@@ -189,7 +190,7 @@ class NativeAdrenoVm final {
      * map/unmap pay a full extra audit only every 64th operation (int-139: 4 full walks of the 2 GiB aperture made every map 70 ms). */
     ArmSmmu4KStatus observeStreamsOnly() const;
     ArmSmmu4KStatus observeCheap();
-    static ArmSmmu4KStatus notOurFault(ArmSmmu4KStatus,uint32_t word);
+    static ArmSmmu4KStatus notOurFault(ArmSmmu4KStatus,const ArmSmmu4KStreamResult &);
     unsigned since_audit_=0;
     IOReturn failAt(ArmSmmu4KStatus,unsigned line);
     Mapping *find(uint64_t);
@@ -227,7 +228,7 @@ public:
      * lines a user mapping of the same pages left behind. Left alone: coherent mappings, memory no CPU mapping caches (write-combined
      * while trusted, imports their owner maps non-cacheable), and the driver's own synchronized buffers, whose
      * writers cleaned what they stored. Only the mappings with such work are visited. */
-    IOReturn publishMapped();
+    IOReturn publishMapped(int32_t pid=0);
     /* The submit path saw a CPU-cached word that DRAM did not hold yet in a client's BO: from now on write-combined BOs are maintained
      * like any other (sticky; the safe behaviour of int-070..097). */
     void distrustWriteCombined() {distrust_write_combined_=true;}
@@ -303,6 +304,11 @@ public:
     /* The lower region's table root with this VM's ASID in bits 63:48: what the bank's TTBR0 holds while the GPU runs this VM. */
     uint64_t ttbr0() const {return regions_[0].state && context_?regions_[0].state->tables.root_physical|(uint64_t)context_->asid<<48:0;}
     unsigned asid() const {return context_?context_->asid:0;}
+    /* The process that opened this address space, for a fault's report. */
+    void setOwner(const char *name) {if(name)strlcpy(owner_,name,sizeof owner_);}
+    const char *owner() const {return owner_;}
+    /* The mapping at or just below address (out: its start, its bytes, the next mapping's start or 0): false without one. */
+    bool mappingBelow(uint64_t address,uint64_t out[3]) const;
     /* TLBIASID of this VM's ASID (its translations only), for an ASID about to be given to another table. */
     IOReturn invalidateAsid();
     size_t objectCount() const {return objects_;}
