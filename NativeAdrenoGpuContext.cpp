@@ -2,6 +2,9 @@
 #include "NativeAdrenoGpuContext.h"
 #include "ArmSmmu4KMmio.h"
 #include <IOKit/IOLib.h>
+#if __has_include("ShengGmuSource.h")
+#include "ShengGmuSource.h"
+#endif
 
 extern "C" volatile uint32_t native_adreno_pool_mib;
 extern "C" volatile uint32_t native_adreno_pool_stats[8],native_adreno_pool_status;
@@ -14,8 +17,8 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     if(!report)return kIOReturnBadArgument;
     *report={};
     if(used_)return kIOReturnBusy;
-    if(!io || !slots || !sids || bank>63 || !asid || asid>0xffff || slots[0]>127 || slots[1]>127 ||
-        slots[0]==slots[1])return kIOReturnBadArgument;
+    if(!io || !slots || !sids || bank>63 || !asid || asid>0xffff || slots[0]>127 ||
+        (sids[1]!=0xffff && (slots[1]>127 || slots[0]==slots[1])))return kIOReturnBadArgument;
     used_=true;
     IOReturn status=kIOReturnSuccess;
     auto step=[&](Step s) {report->step=s;if(progress)progress(s);};
@@ -39,9 +42,33 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         /* Not fatal: without it each pooled BO changes its pages' attribute itself, as a scattered one does. */
         if(native_adreno_wc_enabled && NativeAdrenoMemory::poolBytes())native_adreno_pool_wc=(uint32_t)NativeAdrenoMemory::writeCombinePool()|1u<<31;
     }
-    if(!status)status=tables_.allocate(TablePages*0x1000,report->output_bits,true,TablePages*0x1000);
-    for(unsigned i=0;!status && i<GpuBufferCount;++i)
+    bool adopted_pool=false;
+#if defined(SHENG_GPU_POOL_BASE) && defined(SHENG_GPU_POOL_BYTES)
+    if(!status) {
+        uint64_t at=SHENG_GPU_POOL_BASE;
+        status=tables_.adopt(at,TablePages*0x1000,report->output_bits,TablePages*0x1000);
+        IOLog("NativeAdreno: gpu pool tables %x at %llx\n",(unsigned)status,(unsigned long long)at);
+        if(!status)at+=TablePages*0x1000;
+        for(unsigned i=0;!status && i<GpuBufferCount;++i) {
+            if(at>SHENG_GPU_POOL_BASE+SHENG_GPU_POOL_BYTES || kBytes[i]>SHENG_GPU_POOL_BASE+SHENG_GPU_POOL_BYTES-at) {
+                status=kIOReturnNoResources;break;
+            }
+            status=buffers_[i].adopt(at,kBytes[i],report->output_bits,kBytes[i]);
+            if(status)IOLog("NativeAdreno: gpu pool buffer %u %x at %llx\n",i,(unsigned)status,(unsigned long long)at);
+            if(!status)at+=kBytes[i];
+        }
+        if(status) {
+            for(unsigned i=0;i<GpuBufferCount;++i)if(buffers_[i].backed())(void)buffers_[i].release();
+            if(tables_.backed())(void)tables_.release();
+            IOLog("NativeAdreno: gpu pool fallback after %x (tables backed=%u)\n",(unsigned)status,tables_.backed()?1u:0u);
+            status=kIOReturnSuccess;
+        } else adopted_pool=true;
+    }
+#endif
+    if(!status && !adopted_pool)status=tables_.allocate(TablePages*0x1000,report->output_bits,true,TablePages*0x1000);
+    for(unsigned i=0;!status && !adopted_pool && i<GpuBufferCount;++i)
         status=buffers_[i].allocate(kBytes[i],report->output_bits,true,kBytes[i]);
+    if(status)IOLog("NativeAdreno: gpu context alloc failed %x\n",(unsigned)status);
     if(!status) {
         step(Prepare);
         status=smmu_.prepare(&tables_,0,0,GpuApertureBytes,NativeAdrenoSmmuContext::MaxLeaves,
@@ -59,8 +86,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     }
     if(!status) {
         step(Attach);
+        const unsigned routes_n=sids[1]==0xffff?1u:2u;
         const ArmSmmu4KStream routes[2]={{slots[0],sids[0]},{slots[1],sids[1]}};
-        status=smmu_.attach(routes,2);
+        status=smmu_.attach(routes,routes_n);
         const ArmSmmu4KStreamResult *s=smmu_.streamResult();
         report->route_status=smmu_.attachStatus();
         report->route_phase=s->phase;report->route_writes=s->writes;report->routes_verified=s->streams_verified;
