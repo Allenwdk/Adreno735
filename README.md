@@ -1,4 +1,4 @@
-# Adreno740
+# Adreno735
 
 Native XNU kernel GPU driver for Qualcomm Adreno 740 (SM8550).
 

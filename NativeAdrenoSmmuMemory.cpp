@@ -121,7 +121,11 @@ static int publishTable(void *cookie,volatile uint64_t *page,size_t bytes)
     auto *pages=static_cast<NativeAdrenoTablePages *>(cookie);
     if(!pages || pages->quarantined() || !page || bytes!=4096 || ((uintptr_t)page&4095) || !pages->contains(page))return 1;
     if(native_adreno_walk_coherent[0]) {
+#if defined(__aarch64__)
         __asm__ volatile("dsb st":::"memory");
+#else
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
         native_adreno_walk_coherent[1]=native_adreno_walk_coherent[1]+1;
         return 0;
     }

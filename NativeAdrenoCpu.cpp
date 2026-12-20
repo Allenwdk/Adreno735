@@ -11,6 +11,7 @@
 #include <machine/machine_routines.h>
 extern "C" int get_preemption_level(void);
 extern "C" vm_offset_t phystokv(uint64_t pa);
+extern "C" void *secure_memset(void *, int, size_t);
 /* Whether a physical page is memory the kernel manages (and phystokv covers): its own range, and on a kernel that adopts DRAM
  * outside that range (a second bank) the adopted pages too. Device memory and memory the firmware keeps are not. */
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
@@ -404,7 +405,11 @@ IOReturn NativeAdrenoPoolScrub(void *mapping,size_t bytes,bool drop_lines)
 {
     const uint64_t physical=reinterpret_cast<uintptr_t>(mapping);
     if(!physical || !bytes || ((physical|bytes)&4095))return kIOReturnBadArgument;
-    IOMemoryDescriptor *run=IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)physical,bytes,kIODirectionInOut);
+    IOAddressRange span = {physical, bytes};
+    const IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) |
+        static_cast<IOOptionBits>(kIOMemoryTypePhysical64) |
+        (static_cast<IOOptionBits>(kIOWriteCombineCache) << kIOMemoryBufferCacheShift);
+    IOMemoryDescriptor *run = IOMemoryDescriptor::withOptions(&span, 1, 0, nullptr, options, nullptr);
     if(!run)return kIOReturnNoMemory;
     IOMemoryMap *map=run->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapWriteCombineCache);
     run->release();
@@ -415,7 +420,8 @@ IOReturn NativeAdrenoPoolScrub(void *mapping,size_t bytes,bool drop_lines)
     if(!status) {
         volatile uint64_t *const mine=native_adreno_pool_scrubbing[(unsigned)cpu_number()&15];
         mine[1]=bytes;mine[0]=physical;
-        bzero(address,bytes);
+        // XNU store-only clearing avoids DC ZVA on the temporary mapping.
+        secure_memset(address, 0, bytes);
         __asm__ volatile("dsb sy":::"memory");
         mine[0]=0;
     }
